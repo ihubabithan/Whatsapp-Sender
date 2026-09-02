@@ -50,6 +50,8 @@ export function friendlyApiError(error: unknown) {
   };
   const status = anyError.response?.status;
   const meta = anyError.response?.data?.error;
+  const message = meta?.message?.toLowerCase() ?? "";
+  if (meta?.code === 131005 || message.includes("access denied")) return "Meta denied this API call. Check that this access token has WhatsApp messaging permission for this exact Phone Number ID.";
   if (!navigator.onLine) return "You appear to be offline. Check your internet connection.";
   if (status === 401 || status === 403) return "Meta rejected the credentials or permissions. Check the access token and app permissions.";
   if (status === 400 && meta?.message?.toLowerCase().includes("template")) return "Meta could not send this template. Check template name, approval status, and language.";

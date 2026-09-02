@@ -4,6 +4,13 @@ export type WhatsAppConfig = {
   languageCode: string;
 };
 
+export type TemplateMediaHeader = {
+  mediaType: "image" | "document" | "video";
+  sourceType: "link" | "id";
+  value: string;
+  filename?: string;
+};
+
 export type SavedTemplate = {
   id: string;
   name: string;

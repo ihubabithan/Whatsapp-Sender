@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation } from "@tanstack/react-query";
 import { createColumnHelper, flexRender, getCoreRowModel, useReactTable } from "@tanstack/react-table";
@@ -12,6 +12,7 @@ import {
   Eye,
   EyeOff,
   FileSpreadsheet,
+  Image as ImageIcon,
   Moon,
   Plus,
   RefreshCcw,
@@ -22,6 +23,7 @@ import {
   Sun,
   Trash2,
   Upload,
+  UsersRound,
 } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
@@ -32,10 +34,10 @@ import { Input } from "./components/ui/input";
 import { Select } from "./components/ui/select";
 import { Badge } from "./components/ui/badge";
 import { configSchema, templateSchema, type ConfigFormValues, type TemplateFormValues } from "./schemas/forms";
-import { sendTemplateMessage } from "./services/metaApi";
+import { buildMessagesEndpoint, buildTemplateMessagePayload, sendTemplateMessage } from "./services/metaApi";
 import { useAppStore } from "./store/appStore";
-import type { DynamicField, NumberRow, RowStatus } from "./types/app";
-import { estimateEta, formatDate, friendlyApiError, isValidPhone, prettyJson, splitPhoneInput } from "./lib/utils";
+import type { DynamicField, NumberRow, RowStatus, TemplateMediaHeader } from "./types/app";
+import { estimateEta, formatDate, friendlyApiError, isValidPhone, normalizePhone, prettyJson, splitPhoneInput } from "./lib/utils";
 
 const languages = ["en", "en_US", "ta", "ta_IN", "hi", "hi_IN", "ml", "ml_IN", "te", "te_IN", "kn", "kn_IN", "mr", "gu", "bn", "ar", "es", "fr"];
 const navItems = [
@@ -44,6 +46,7 @@ const navItems = [
   { id: "templates", label: "Saved Templates", icon: Copy },
 ] as const;
 type PageId = (typeof navItems)[number]["id"];
+type HeaderMediaType = "none" | TemplateMediaHeader["mediaType"];
 
 function statusClass(status: RowStatus) {
   if (status === "Success") return "bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300";
@@ -58,6 +61,51 @@ function rowVariables(row: NumberRow) {
 
 function dynamicValue(row: NumberRow, field: DynamicField) {
   return rowVariables(row)[field.label] || field.defaultValue || "";
+}
+
+function isHttpUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function cleanMediaValue(value: string) {
+  const trimmed = value.trim();
+  return trimmed.match(/^\[[^\]]+\]\((https?:\/\/[^)]+)\)$/i)?.[1] ?? trimmed;
+}
+
+function looksLikeIndianLocalMobile(value: string) {
+  return /^[6-9]\d{9}$/.test(normalizePhone(value));
+}
+
+function recipientForMeta(value: string) {
+  const normalized = normalizePhone(value);
+  return looksLikeIndianLocalMobile(normalized) ? `91${normalized}` : normalized;
+}
+
+const numberRowColumnHelper = createColumnHelper<NumberRow>();
+
+function FieldLabel({ children }: { children: ReactNode }) {
+  return <span className="mb-1 block text-xs font-semibold uppercase text-slate-500">{children}</span>;
+}
+
+function MetricPill({ label, value, tone = "slate" }: { label: string; value: string | number; tone?: "slate" | "emerald" | "rose" | "sky" | "amber" }) {
+  const tones = {
+    slate: "border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300",
+    emerald: "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300",
+    rose: "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300",
+    sky: "border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-300",
+    amber: "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300",
+  };
+  return (
+    <div className={`rounded-lg border px-3 py-2 ${tones[tone]}`}>
+      <p className="text-[11px] font-semibold uppercase">{label}</p>
+      <p className="mt-0.5 text-lg font-black leading-none">{value}</p>
+    </div>
+  );
 }
 
 function App() {
@@ -155,11 +203,18 @@ function ConfigurationPage() {
   const setConfigDraftTested = useAppStore((state) => state.setConfigDraftTested);
   const [showToken, setShowToken] = useState(false);
   const [testPhone, setTestPhone] = useState("");
-  const [testTemplate, setTestTemplate] = useState("welcome_message");
+  const [testTemplate, setTestTemplate] = useState("hello_world");
   const [testResponse, setTestResponse] = useState<unknown>(null);
   const { register, handleSubmit, watch, reset, formState } = useForm<ConfigFormValues>({
     resolver: zodResolver(configSchema),
     defaultValues: config ?? { accessToken: "", phoneNumberId: "", languageCode: "en_US" },
+  });
+  const configPreview = watch();
+  const testRecipient = testPhone.trim() ? recipientForMeta(testPhone) : "919876543210";
+  const testTemplateName = testTemplate.trim() || "hello_world";
+  const testPayloadPreview = buildTemplateMessagePayload(testRecipient, {
+    name: testTemplateName,
+    language: { code: configPreview.languageCode || "en_US" },
   });
 
   useEffect(() => {
@@ -176,7 +231,7 @@ function ConfigurationPage() {
       const number = testPhone.trim();
       if (!isValidPhone(number)) throw new Error("Enter a valid test phone number with country code.");
       if (!testTemplate.trim()) throw new Error("Enter a test template name.");
-      return sendTemplateMessage(values, number.replace(/^\+/, ""), testTemplate.trim(), values.languageCode);
+      return sendTemplateMessage(values, recipientForMeta(number), testTemplate.trim(), values.languageCode);
     },
     onSuccess: (data) => {
       setConfigDraftTested(true);
@@ -263,10 +318,27 @@ function ConfigurationPage() {
       </Card>
       <Card className="self-start">
         <CardHeader>
-          <h3 className="font-bold">Saved JSON Shape</h3>
+          <h3 className="font-bold">Configuration Preview</h3>
         </CardHeader>
-        <CardContent>
-          <pre className="overflow-auto rounded-lg bg-slate-950 p-4 text-xs text-emerald-200">{prettyJson(config ?? { accessToken: "", phoneNumberId: "", languageCode: "en_US" })}</pre>
+        <CardContent className="grid gap-4">
+          <div>
+            <p className="mb-2 text-sm font-semibold">Saved JSON Shape</p>
+            <pre className="overflow-auto rounded-lg bg-slate-950 p-4 text-xs text-emerald-200">{prettyJson(config ?? { accessToken: "", phoneNumberId: "", languageCode: "en_US" })}</pre>
+          </div>
+          <div>
+            <p className="mb-2 text-sm font-semibold">Test Request Preview</p>
+            <pre className="overflow-auto rounded-lg bg-slate-950 p-4 text-xs text-emerald-200">
+              {prettyJson({
+                method: "POST",
+                endpoint: configPreview.phoneNumberId ? buildMessagesEndpoint(configPreview.phoneNumberId) : "https://graph.facebook.com/v23.0/{phone-number-id}/messages",
+                headers: {
+                  Authorization: configPreview.accessToken ? "Bearer <hidden>" : "Bearer <missing>",
+                  "Content-Type": "application/json",
+                },
+                body: testPayloadPreview,
+              })}
+            </pre>
+          </div>
         </CardContent>
       </Card>
     </div>
@@ -297,11 +369,11 @@ function TemplatesPage() {
       <Card className="self-start">
         <CardHeader>
           <h3 className="text-lg font-bold">Save Template</h3>
-          <p className="text-sm text-slate-500">Use Meta-approved template names, such as welcome_message.</p>
+          <p className="text-sm text-slate-500">Use Meta-approved template names, such as hello_world.</p>
         </CardHeader>
         <CardContent>
           <form className="grid gap-3" onSubmit={handleSubmit(onSubmit)}>
-            <Input placeholder="welcome_message" {...register("name")} />
+            <Input placeholder="hello_world" {...register("name")} />
             {formState.errors.name && <span className="text-xs text-rose-600">{formState.errors.name.message}</span>}
             <Button type="submit">
               <Plus size={16} />
@@ -381,6 +453,18 @@ function SenderPage({ goToConfig, goToTemplates }: { goToConfig: () => void; goT
   const [pageIndex, setPageIndex] = useState(0);
   const [sending, setSending] = useState(false);
   const [startedAt, setStartedAt] = useState<number | null>(null);
+  const [headerMediaType, setHeaderMediaType] = useState<HeaderMediaType>(() => {
+    const saved = localStorage.getItem("whatsapp-header-media-type") ?? localStorage.getItem("whatsapp-header-image-source");
+    if (saved === "image" || saved === "document" || saved === "video") return saved;
+    if (saved === "link" || saved === "id") return "image";
+    return "none";
+  });
+  const [headerMediaSource, setHeaderMediaSource] = useState<TemplateMediaHeader["sourceType"]>(() => {
+    const saved = localStorage.getItem("whatsapp-header-media-source") ?? localStorage.getItem("whatsapp-header-image-source");
+    return saved === "id" ? "id" : "link";
+  });
+  const [headerMediaValue, setHeaderMediaValue] = useState(() => localStorage.getItem("whatsapp-header-media-value") ?? localStorage.getItem("whatsapp-header-image-value") ?? "");
+  const [headerDocumentFilename, setHeaderDocumentFilename] = useState(() => localStorage.getItem("whatsapp-header-document-filename") ?? "");
   const [dynamicFields, setDynamicFields] = useState<DynamicField[]>(() => {
     const saved = localStorage.getItem("whatsapp-dynamic-fields");
     return saved ? (JSON.parse(saved) as DynamicField[]) : [];
@@ -403,6 +487,13 @@ function SenderPage({ goToConfig, goToTemplates }: { goToConfig: () => void; goT
     localStorage.setItem("whatsapp-dynamic-fields", JSON.stringify(dynamicFields));
   }, [dynamicFields]);
 
+  useEffect(() => {
+    localStorage.setItem("whatsapp-header-media-type", headerMediaType);
+    localStorage.setItem("whatsapp-header-media-source", headerMediaSource);
+    localStorage.setItem("whatsapp-header-media-value", headerMediaValue);
+    localStorage.setItem("whatsapp-header-document-filename", headerDocumentFilename);
+  }, [headerDocumentFilename, headerMediaSource, headerMediaType, headerMediaValue]);
+
   const filteredRows = useMemo(() => rows.filter((row) => row.phone.includes(search) || row.status.toLowerCase().includes(search.toLowerCase())), [rows, search]);
   const pagedRows = useMemo(() => filteredRows.slice(pageIndex * pageSize, pageIndex * pageSize + pageSize), [filteredRows, pageIndex, pageSize]);
   const totalPages = Math.max(Math.ceil(filteredRows.length / pageSize), 1);
@@ -415,15 +506,26 @@ function SenderPage({ goToConfig, goToTemplates }: { goToConfig: () => void; goT
     const completed = success + failed;
     return { total, success, failed, pending, sendingCount, completed, successRate: total ? Math.round((success / total) * 100) : 0 };
   }, [rows]);
+  const mediaHeader = useMemo<TemplateMediaHeader | undefined>(() => {
+    const value = cleanMediaValue(headerMediaValue);
+    if (headerMediaType === "none" || !value) return undefined;
+    return { mediaType: headerMediaType, sourceType: headerMediaSource, value, filename: headerDocumentFilename };
+  }, [headerDocumentFilename, headerMediaSource, headerMediaType, headerMediaValue]);
+  const isHelloWorldTemplate = template.trim() === "hello_world";
+  const effectiveMediaHeader = isHelloWorldTemplate ? undefined : mediaHeader;
+  const selectedRows = useMemo(() => rows.filter((row) => row.selected), [rows]);
 
   const validationErrors = [
     !config && "Configuration missing",
     config && !config.accessToken && "Access token missing",
     config && !config.phoneNumberId && "Phone Number ID missing",
     !template && "Choose a template",
+    !isHelloWorldTemplate && headerMediaType !== "none" && !cleanMediaValue(headerMediaValue) && "Add the media header value",
+    !isHelloWorldTemplate && mediaHeader?.sourceType === "link" && !isHttpUrl(mediaHeader.value) && "Media URL must start with http:// or https://",
     rows.length === 0 && "Add at least one phone number",
-    rows.some((row) => !isValidPhone(row.phone)) && "Fix invalid phone numbers",
-    dynamicFields.some((field) => rows.some((row) => !dynamicValue(row, field).trim())) && "Fill all dynamic field values",
+    rows.length > 0 && selectedRows.length === 0 && "Select at least one number",
+    selectedRows.some((row) => !isValidPhone(row.phone)) && "Fix invalid selected phone numbers",
+    !isHelloWorldTemplate && dynamicFields.some((field) => selectedRows.some((row) => !dynamicValue(row, field).trim())) && "Fill all selected dynamic field values",
     !navigator.onLine && "Internet unavailable",
   ].filter(Boolean) as string[];
   const canSend = validationErrors.length === 0 && !sending;
@@ -435,7 +537,7 @@ function SenderPage({ goToConfig, goToTemplates }: { goToConfig: () => void; goT
     });
   };
 
-  const bodyParametersForRow = (row: NumberRow) => dynamicFields.map((field) => dynamicValue(row, field));
+  const bodyParametersForRow = (row: NumberRow) => (isHelloWorldTemplate ? [] : dynamicFields.map((field) => dynamicValue(row, field)));
 
   const handleAddNumbers = useCallback(
     (values: Array<string | { phone: string; variables?: Record<string, string> }>) => {
@@ -477,19 +579,39 @@ function SenderPage({ goToConfig, goToTemplates }: { goToConfig: () => void; goT
   };
 
   const sendRows = async (targets: NumberRow[]) => {
-    if (!config) return;
-    if (!canSend && targets.length === rows.length) {
-      toast.error(validationErrors[0]);
+    const sendableTargets = targets;
+    const runErrors = [
+      !config && "Configuration missing",
+      config && !config.accessToken && "Access token missing",
+      config && !config.phoneNumberId && "Phone Number ID missing",
+      !template && "Choose a template",
+      !isHelloWorldTemplate && headerMediaType !== "none" && !cleanMediaValue(headerMediaValue) && "Add the media header value",
+      !isHelloWorldTemplate && mediaHeader?.sourceType === "link" && !isHttpUrl(mediaHeader.value) && "Media URL must start with http:// or https://",
+      sendableTargets.length === 0 && "Select at least one number",
+      sendableTargets.some((row) => !isValidPhone(row.phone)) && "Fix invalid selected phone numbers",
+      !isHelloWorldTemplate && dynamicFields.some((field) => sendableTargets.some((row) => !dynamicValue(row, field).trim())) && "Fill all selected dynamic field values",
+      !navigator.onLine && "Internet unavailable",
+    ].filter(Boolean) as string[];
+
+    if (runErrors.length) {
+      toast.error(runErrors[0]);
       return;
     }
+    if (!config) return;
+
     setSending(true);
     setStartedAt(Date.now());
-    for (const row of targets.filter((target) => isValidPhone(target.phone))) {
+    let successCount = 0;
+    let failedCount = 0;
+
+    for (const row of sendableTargets) {
       updateRow(row.id, { status: "Sending", response: undefined });
       try {
-        const response = await sendTemplateMessage(config, row.phone, template, language, bodyParametersForRow(row));
+        const response = await sendTemplateMessage(config, recipientForMeta(row.phone), template, language, bodyParametersForRow(row), effectiveMediaHeader);
+        successCount += 1;
         updateRow(row.id, { status: "Success", response, timestamp: new Date().toISOString() });
       } catch (error) {
+        failedCount += 1;
         updateRow(row.id, {
           status: "Failed",
           response: { message: friendlyApiError(error), raw: (error as { response?: { data?: unknown } }).response?.data ?? String(error) },
@@ -498,7 +620,11 @@ function SenderPage({ goToConfig, goToTemplates }: { goToConfig: () => void; goT
       }
     }
     setSending(false);
-    toast.success("Send run completed.");
+    if (failedCount) {
+      toast.error(`Send run completed. Accepted: ${successCount}. Failed: ${failedCount}.`);
+    } else {
+      toast.success(`Send run completed. Accepted by Meta: ${successCount}.`);
+    }
   };
 
   const exportRows = (scope: "Success" | "Failed" | "All") => {
@@ -520,127 +646,185 @@ function SenderPage({ goToConfig, goToTemplates }: { goToConfig: () => void; goT
     XLSX.utils.book_append_sheet(workbook, worksheet, scope);
     XLSX.writeFile(workbook, `whatsapp-${scope.toLowerCase()}-report.xlsx`);
   };
-
   return (
     <div className="grid gap-5">
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
-        <StatCard label="Total Numbers" value={stats.total} />
-        <StatCard label="Sent Successfully" value={stats.success} tone="emerald" />
-        <StatCard label="Failed" value={stats.failed} tone="rose" />
-        <StatCard label="Pending" value={stats.pending} />
-        <StatCard label="Success Rate" value={`${stats.successRate}%`} tone="sky" />
-      </div>
+      <section className="grid gap-3 rounded-lg border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-950 sm:grid-cols-2 xl:grid-cols-5">
+        <MetricPill label="Total" value={stats.total} />
+        <MetricPill label="Selected" value={selectedRows.length} tone={selectedRows.length ? "emerald" : "amber"} />
+        <MetricPill label="Accepted" value={stats.success} tone="emerald" />
+        <MetricPill label="Failed" value={stats.failed} tone="rose" />
+        <MetricPill label="Rate" value={`${stats.successRate}%`} tone="sky" />
+      </section>
 
-      <Card>
-        <CardContent className="grid gap-4">
-          <div className="sticky top-[73px] z-10 grid gap-3 rounded-lg border border-slate-200 bg-white p-3 shadow-sm dark:border-slate-800 dark:bg-slate-950 xl:grid-cols-[1fr_180px_auto_auto_auto]">
-            <label className="relative">
-              <span className="mb-1 block text-xs font-semibold text-slate-500">Template</span>
-              <Select value={template} onChange={(event) => setTemplate(event.target.value)}>
-                <option value="">Choose template</option>
-                {templates.map((item) => (
-                  <option key={item.id} value={item.name}>
-                    {item.name}
-                  </option>
-                ))}
-              </Select>
-              <ChevronDown className="pointer-events-none absolute right-3 top-8 text-slate-400" size={16} />
-            </label>
-            <label>
-              <span className="mb-1 block text-xs font-semibold text-slate-500">Language</span>
-              <Select value={language} onChange={(event) => setLanguage(event.target.value)}>
-                {languages.map((item) => (
-                  <option key={item} value={item}>
-                    {item}
-                  </option>
-                ))}
-              </Select>
-            </label>
-            <Button variant="secondary" onClick={addBlankRow} title="Adds a blank row; paste one or many numbers into it">
-              <Plus size={16} />
-              Add Number
-            </Button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".xlsx,.xls"
-              className="hidden"
-              onChange={(event) => event.target.files?.[0] && handleExcel(event.target.files[0])}
-            />
-            <Button variant="outline" onClick={() => fileInputRef.current?.click()}>
-              <Upload size={16} />
-              Upload Excel
-            </Button>
-            <Button disabled={!canSend} onClick={() => sendRows(rows.filter((row) => row.status !== "Success"))}>
-              {sending ? <RefreshCcw className="animate-spin" size={16} /> : <Send size={16} />}
-              {sending ? "Sending..." : "Send"}
-            </Button>
-          </div>
+      <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(300px,360px)]">
+        <div className="grid min-w-0 gap-5">
+          <Card>
+            <CardHeader className="flex flex-col gap-3 border-b-0 pb-2 lg:flex-row lg:items-center lg:justify-between">
+              <div className="flex items-center gap-3">
+                <div className="grid h-10 w-10 place-items-center rounded-lg bg-emerald-600 text-white">
+                  <Send size={18} />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold">Campaign Setup</h3>
+                  <p className="text-sm text-slate-500">{template || "No template selected"} / {language}</p>
+                </div>
+              </div>
+              <Badge className={canSend ? "bg-emerald-600 text-white" : "bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300"}>
+                {canSend ? "Ready" : "Needs attention"}
+              </Badge>
+            </CardHeader>
+            <CardContent className="grid gap-4">
+              {validationErrors.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm font-medium text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                  <AlertTriangle size={16} />
+                  {validationErrors.join(" | ")}
+                  {!config && (
+                    <Button size="sm" variant="outline" onClick={goToConfig}>
+                      Configure
+                    </Button>
+                  )}
+                  {!template && (
+                    <Button size="sm" variant="outline" onClick={goToTemplates}>
+                      Add Template
+                    </Button>
+                  )}
+                </div>
+              )}
 
-          {validationErrors.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-              <AlertTriangle size={16} />
-              {validationErrors.join(" | ")}
-              {!config && (
-                <Button size="sm" variant="outline" onClick={goToConfig}>
-                  Configure
+              <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_160px]">
+                <label className="relative">
+                  <FieldLabel>Template</FieldLabel>
+                  <Select value={template} onChange={(event) => setTemplate(event.target.value)}>
+                    <option value="">Choose template</option>
+                    {templates.map((item) => (
+                      <option key={item.id} value={item.name}>
+                        {item.name}
+                      </option>
+                    ))}
+                  </Select>
+                  <ChevronDown className="pointer-events-none absolute right-3 top-8 text-slate-400" size={16} />
+                </label>
+                <label>
+                  <FieldLabel>Language</FieldLabel>
+                  <Select value={language} onChange={(event) => setLanguage(event.target.value)}>
+                    {languages.map((item) => (
+                      <option key={item} value={item}>
+                        {item}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button variant="secondary" onClick={addBlankRow} title="Add number">
+                  <Plus size={16} />
+                  Add Number
                 </Button>
-              )}
-              {!template && (
-                <Button size="sm" variant="outline" onClick={goToTemplates}>
-                  Add Template
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".xlsx,.xls"
+                  className="hidden"
+                  onChange={(event) => event.target.files?.[0] && handleExcel(event.target.files[0])}
+                />
+                <Button variant="outline" onClick={() => fileInputRef.current?.click()}>
+                  <Upload size={16} />
+                  Upload Excel
                 </Button>
-              )}
-            </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {!isHelloWorldTemplate && (
+            <Card>
+              <CardHeader className="flex items-center gap-3 border-b-0 pb-2">
+                <div className="grid h-10 w-10 place-items-center rounded-lg bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300">
+                  <ImageIcon size={18} />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold">Header Media</h3>
+                  <p className="text-sm text-slate-500">{headerMediaType === "none" ? "No media" : `${headerMediaType} / ${headerMediaSource}`}</p>
+                </div>
+              </CardHeader>
+              <CardContent className="grid gap-4 md:grid-cols-[150px_130px_minmax(0,1fr)_180px]">
+                <label>
+                  <FieldLabel>Header</FieldLabel>
+                  <Select value={headerMediaType} onChange={(event) => setHeaderMediaType(event.target.value as HeaderMediaType)}>
+                    <option value="none">No media</option>
+                    <option value="image">Image</option>
+                    <option value="document">Document</option>
+                    <option value="video">Video</option>
+                  </Select>
+                </label>
+                <label>
+                  <FieldLabel>Source</FieldLabel>
+                  <Select value={headerMediaSource} disabled={headerMediaType === "none"} onChange={(event) => setHeaderMediaSource(event.target.value as TemplateMediaHeader["sourceType"])}>
+                    <option value="link">URL</option>
+                    <option value="id">Media ID</option>
+                  </Select>
+                </label>
+                <label>
+                  <FieldLabel>{headerMediaSource === "id" ? "Media ID" : "Media URL"}</FieldLabel>
+                  <Input
+                    value={headerMediaValue}
+                    disabled={headerMediaType === "none"}
+                    placeholder={headerMediaSource === "id" ? "1234567890" : "https://example.com/file.pdf"}
+                    onChange={(event) => setHeaderMediaValue(event.target.value)}
+                  />
+                </label>
+                <label>
+                  <FieldLabel>Filename</FieldLabel>
+                  <Input
+                    value={headerDocumentFilename}
+                    disabled={headerMediaType !== "document"}
+                    placeholder="brochure.pdf"
+                    onChange={(event) => setHeaderDocumentFilename(event.target.value)}
+                  />
+                </label>
+              </CardContent>
+            </Card>
           )}
 
-          <DynamicFieldsCard
-            fields={dynamicFields}
-            setFields={setDynamicFields}
-            addField={addDynamicField}
-            samplePayload={{
-              messaging_product: "whatsapp",
-              to: rows[0]?.phone || "919876543210",
-              type: "template",
-              template: {
-                name: template || "welcome_message",
-                language: { code: language },
-                ...(dynamicFields.length
-                  ? {
-                      components: [
-                        {
-                          type: "body",
-                          parameters: dynamicFields.map((field) => ({
-                            type: "text",
-                            text: rows[0] ? dynamicValue(rows[0], field) || `{{${field.label}}}` : field.defaultValue || `{{${field.label}}}`,
-                          })),
-                        },
-                      ],
-                    }
-                  : {}),
-              },
-            }}
-          />
+          <DynamicFieldsCard fields={dynamicFields} setFields={setDynamicFields} addField={addDynamicField} disabled={isHelloWorldTemplate} />
 
           <DropZone onFiles={(files) => files[0] && handleExcel(files[0])} onPasteNumbers={handleAddNumbers} />
+        </div>
 
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-900/40">
-            <div className="mb-2 flex justify-between text-sm font-semibold">
-              <span>{sending ? "Sending..." : "Progress"}</span>
-              <span>{stats.completed} / {stats.total} Sent</span>
-            </div>
-            <div className="h-3 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-              <div className="h-full bg-emerald-600 transition-all" style={{ width: `${stats.total ? (stats.completed / stats.total) * 100 : 0}%` }} />
-            </div>
-            <div className="mt-3 grid gap-2 text-sm text-slate-600 dark:text-slate-400 sm:grid-cols-4">
-              <span>Success: {stats.success}</span>
-              <span>Failed: {stats.failed}</span>
-              <span>Remaining: {stats.pending + stats.sendingCount}</span>
-              <span>ETA: {estimateEta(startedAt, stats.completed, stats.total)}</span>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+        <aside className="grid min-w-0 content-start gap-5">
+          <Card>
+            <CardHeader className="flex items-center gap-3 border-b-0 pb-2">
+              <div className="grid h-10 w-10 place-items-center rounded-lg bg-slate-100 text-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                <UsersRound size={18} />
+              </div>
+              <div>
+                <h3 className="text-lg font-bold">Send Status</h3>
+                <p className="text-sm text-slate-500">{selectedRows.length} selected / {stats.pending + stats.sendingCount} remaining</p>
+              </div>
+            </CardHeader>
+            <CardContent className="grid gap-4">
+              <div className="grid grid-cols-2 gap-3">
+                <MetricPill label="Selected" value={selectedRows.length} tone={selectedRows.length ? "emerald" : "amber"} />
+                <MetricPill label="Pending" value={stats.pending} />
+              </div>
+              <div>
+                <div className="mb-2 flex justify-between text-sm font-semibold">
+                  <span>{sending ? "Sending..." : "Progress"}</span>
+                  <span>{stats.completed} / {stats.total}</span>
+                </div>
+                <div className="h-3 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                  <div className="h-full bg-emerald-600 transition-all" style={{ width: `${stats.total ? (stats.completed / stats.total) * 100 : 0}%` }} />
+                </div>
+              </div>
+              <div className="grid gap-2 text-sm text-slate-600 dark:text-slate-400">
+                <span>Accepted: {stats.success}</span>
+                <span>Failed: {stats.failed}</span>
+                <span>ETA: {estimateEta(startedAt, stats.completed, stats.total)}</span>
+              </div>
+            </CardContent>
+          </Card>
+        </aside>
+      </div>
 
       <NumbersTable
         rows={pagedRows}
@@ -666,6 +850,8 @@ function SenderPage({ goToConfig, goToTemplates }: { goToConfig: () => void; goT
           resetFailedToPending();
           sendRows(failed);
         }}
+        sendSelected={() => sendRows(selectedRows)}
+        canSend={canSend}
         exportRows={exportRows}
         sending={sending}
         dynamicFields={dynamicFields}
@@ -691,22 +877,46 @@ function NumbersTable(props: {
   clearRows: () => void;
   selectAll: (selected: boolean, ids?: string[]) => void;
   retryFailed: () => void;
+  sendSelected: () => void;
+  canSend: boolean;
   exportRows: (scope: "Success" | "Failed" | "All") => void;
   sending: boolean;
   dynamicFields: DynamicField[];
 }) {
+  const {
+    rows,
+    allRows,
+    filteredRows,
+    search,
+    setSearch,
+    pageIndex,
+    setPageIndex,
+    pageSize,
+    setPageSize,
+    totalPages,
+    addNumbers,
+    updateRow,
+    deleteRows,
+    clearRows,
+    selectAll,
+    retryFailed,
+    sendSelected,
+    canSend,
+    exportRows,
+    sending,
+    dynamicFields,
+  } = props;
   const parentRef = useRef<HTMLDivElement>(null);
-  const selectedIds = props.filteredRows.filter((row) => row.selected).map((row) => row.id);
-  const columnHelper = createColumnHelper<NumberRow>();
+  const selectedIds = filteredRows.filter((row) => row.selected).map((row) => row.id);
   const columns = useMemo(
     () => [
-      columnHelper.display({
+      numberRowColumnHelper.display({
         id: "select",
         cell: ({ row }) => (
-          <input type="checkbox" checked={row.original.selected} onChange={(event) => props.updateRow(row.original.id, { selected: event.target.checked })} />
+          <input type="checkbox" checked={row.original.selected} onChange={(event) => updateRow(row.original.id, { selected: event.target.checked })} />
         ),
       }),
-      columnHelper.accessor("phone", {
+      numberRowColumnHelper.accessor("phone", {
         header: "Phone Number",
         cell: ({ row }) => (
           <Input
@@ -716,23 +926,23 @@ function NumbersTable(props: {
               const parts = splitPhoneInput(text);
               if (parts.length > 1) {
                 event.preventDefault();
-                props.deleteRows([row.original.id]);
-                props.addNumbers(parts);
+                deleteRows([row.original.id]);
+                addNumbers(parts);
               }
             }}
-            onChange={(event) => props.updateRow(row.original.id, { phone: event.target.value.replace(/\s/g, "") })}
+            onChange={(event) => updateRow(row.original.id, { phone: event.target.value.replace(/\s/g, "") })}
             className={!isValidPhone(row.original.phone) ? "border-rose-400" : ""}
             placeholder="+91XXXXXXXXXX"
           />
         ),
       }),
-      columnHelper.display({
+      numberRowColumnHelper.display({
         id: "variables",
         header: "Dynamic Fields",
         cell: ({ row }) =>
-          props.dynamicFields.length ? (
+          dynamicFields.length ? (
             <div className="grid gap-1">
-              {props.dynamicFields.slice(0, 3).map((field) => (
+              {dynamicFields.slice(0, 3).map((field) => (
                 <label key={field.id} className="grid grid-cols-[92px_1fr] items-center gap-2 text-xs">
                   <span className="truncate text-slate-500" title={field.label}>
                     {field.label}
@@ -741,7 +951,7 @@ function NumbersTable(props: {
                     value={rowVariables(row.original)[field.label] ?? ""}
                     placeholder={field.defaultValue || `{{${field.label}}}`}
                     onChange={(event) =>
-                      props.updateRow(row.original.id, {
+                      updateRow(row.original.id, {
                         variables: { ...rowVariables(row.original), [field.label]: event.target.value },
                       })
                     }
@@ -749,34 +959,34 @@ function NumbersTable(props: {
                   />
                 </label>
               ))}
-              {props.dynamicFields.length > 3 && <span className="text-xs text-slate-500">+{props.dynamicFields.length - 3} more fields use defaults/import values</span>}
+              {dynamicFields.length > 3 && <span className="text-xs text-slate-500">+{dynamicFields.length - 3} more fields use defaults/import values</span>}
             </div>
           ) : (
             <span className="text-xs text-slate-500">No variables</span>
           ),
       }),
-      columnHelper.accessor("status", {
+      numberRowColumnHelper.accessor("status", {
         header: "Status",
         cell: ({ row }) => <Badge className={statusClass(row.original.status)}>{row.original.status === "Failed" ? "Retry" : row.original.status}</Badge>,
       }),
-      columnHelper.display({
+      numberRowColumnHelper.display({
         id: "response",
         header: "Response",
         cell: ({ row }) => <span className="line-clamp-2 text-xs text-slate-500">{prettyJson(row.original.response) || "-"}</span>,
       }),
-      columnHelper.display({
+      numberRowColumnHelper.display({
         id: "delete",
         header: "Delete",
         cell: ({ row }) => (
-          <Button variant="ghost" size="icon" onClick={() => props.deleteRows([row.original.id])} title="Delete number">
+          <Button variant="ghost" size="icon" onClick={() => deleteRows([row.original.id])} title="Delete number">
             <Trash2 size={16} />
           </Button>
         ),
       }),
     ],
-    [columnHelper, props],
+    [addNumbers, deleteRows, dynamicFields, updateRow],
   );
-  const table = useReactTable({ data: props.rows, columns, getCoreRowModel: getCoreRowModel() });
+  const table = useReactTable({ data: rows, columns, getCoreRowModel: getCoreRowModel(), getRowId: (row) => row.id });
   const virtualizer = useVirtualizer({
     count: table.getRowModel().rows.length,
     getScrollElement: () => parentRef.current,
@@ -789,13 +999,17 @@ function NumbersTable(props: {
       <CardHeader className="grid gap-3 xl:grid-cols-[1fr_auto]">
         <div>
           <h3 className="text-lg font-bold">Numbers Table</h3>
-          <p className="text-sm text-slate-500">Virtualized for large lists. Current page shows up to {props.pageSize.toLocaleString()} rows.</p>
+          <p className="text-sm text-slate-500">Virtualized for large lists. Current page shows up to {pageSize.toLocaleString()} rows.</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => props.selectAll(true, props.filteredRows.map((row) => row.id))}>Select All</Button>
-          <Button variant="outline" size="sm" onClick={() => props.deleteRows(selectedIds)} disabled={!selectedIds.length}>Delete Selected</Button>
-          <Button variant="danger" size="sm" onClick={() => confirm("Clear all numbers?") && props.clearRows()} disabled={!props.allRows.length}>Clear All</Button>
-          <Button variant="secondary" size="sm" onClick={props.retryFailed} disabled={props.sending || !props.allRows.some((row) => row.status === "Failed")}>
+          <Button size="sm" disabled={!canSend} onClick={sendSelected}>
+            {sending ? <RefreshCcw className="animate-spin" size={15} /> : <Send size={15} />}
+            {sending ? "Sending..." : "Send Selected"}
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => selectAll(true, filteredRows.map((row) => row.id))}>Select All</Button>
+          <Button variant="outline" size="sm" onClick={() => deleteRows(selectedIds)} disabled={!selectedIds.length}>Delete Selected</Button>
+          <Button variant="danger" size="sm" onClick={() => confirm("Clear all numbers?") && clearRows()} disabled={!allRows.length}>Clear All</Button>
+          <Button variant="secondary" size="sm" onClick={retryFailed} disabled={sending || !allRows.some((row) => row.status === "Failed")}>
             <RefreshCcw size={15} />
             Retry Failed
           </Button>
@@ -805,17 +1019,17 @@ function NumbersTable(props: {
         <div className="grid gap-3 md:grid-cols-[1fr_auto_auto_auto_auto]">
           <div className="relative">
             <Search className="absolute left-3 top-2.5 text-slate-400" size={16} />
-            <Input className="pl-9" placeholder="Search by number or status" value={props.search} onChange={(event) => props.setSearch(event.target.value)} />
+            <Input className="pl-9" placeholder="Search by number or status" value={search} onChange={(event) => setSearch(event.target.value)} />
           </div>
-          <Button variant="outline" onClick={() => props.exportRows("Success")}><Download size={16} /> Export Success</Button>
-          <Button variant="outline" onClick={() => props.exportRows("Failed")}><Download size={16} /> Export Failed</Button>
-          <Button variant="outline" onClick={() => props.exportRows("All")}><Download size={16} /> Export All</Button>
-          <Select value={String(props.pageSize)} onChange={(event) => props.setPageSize(Number(event.target.value))}>
+          <Button variant="outline" onClick={() => exportRows("Success")}><Download size={16} /> Export Success</Button>
+          <Button variant="outline" onClick={() => exportRows("Failed")}><Download size={16} /> Export Failed</Button>
+          <Button variant="outline" onClick={() => exportRows("All")}><Download size={16} /> Export All</Button>
+          <Select value={String(pageSize)} onChange={(event) => setPageSize(Number(event.target.value))}>
             {[100, 500, 1000, 2500].map((size) => <option key={size} value={size}>{size} rows</option>)}
           </Select>
         </div>
 
-        {props.allRows.length === 0 ? (
+        {allRows.length === 0 ? (
           <EmptyState title="No numbers yet" text="Add numbers manually, paste a column, or drag an Excel file into the upload area." />
         ) : (
           <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
@@ -850,12 +1064,12 @@ function NumbersTable(props: {
         )}
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
           <span className="text-slate-500">
-            Showing {props.rows.length} of {props.filteredRows.length} filtered rows
+            Showing {rows.length} of {filteredRows.length} filtered rows
           </span>
           <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" disabled={props.pageIndex === 0} onClick={() => props.setPageIndex(Math.max(props.pageIndex - 1, 0))}>Previous</Button>
-            <span>Page {props.pageIndex + 1} / {props.totalPages}</span>
-            <Button variant="outline" size="sm" disabled={props.pageIndex + 1 >= props.totalPages} onClick={() => props.setPageIndex(Math.min(props.pageIndex + 1, props.totalPages - 1))}>Next</Button>
+            <Button variant="outline" size="sm" disabled={pageIndex === 0} onClick={() => setPageIndex(Math.max(pageIndex - 1, 0))}>Previous</Button>
+            <span>Page {pageIndex + 1} / {totalPages}</span>
+            <Button variant="outline" size="sm" disabled={pageIndex + 1 >= totalPages} onClick={() => setPageIndex(Math.min(pageIndex + 1, totalPages - 1))}>Next</Button>
           </div>
         </div>
       </CardContent>
@@ -867,39 +1081,43 @@ function DynamicFieldsCard({
   fields,
   setFields,
   addField,
-  samplePayload,
+  disabled = false,
 }: {
   fields: DynamicField[];
   setFields: React.Dispatch<React.SetStateAction<DynamicField[]>>;
   addField: () => void;
-  samplePayload: unknown;
+  disabled?: boolean;
 }) {
   return (
     <Card>
-      <CardHeader className="grid gap-3 xl:grid-cols-[1fr_auto]">
+      <CardHeader className="flex flex-col gap-3 border-b-0 pb-2 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h3 className="text-lg font-bold">Dynamic Template Fields</h3>
-          <p className="text-sm text-slate-500">
-            Add one field for each Meta body variable. Field order becomes {"{{1}}"}, {"{{2}}"}, {"{{3}}"} in the template.
-          </p>
+          <h3 className="text-lg font-bold">Template Variables</h3>
+          <p className="text-sm text-slate-500">{disabled ? "Inactive for hello_world" : `${fields.length} body field${fields.length === 1 ? "" : "s"}`}</p>
         </div>
-        <Button variant="secondary" onClick={() => addField()}>
+        <Button variant="secondary" onClick={() => addField()} disabled={disabled}>
           <Plus size={16} />
           Add Field
         </Button>
       </CardHeader>
-      <CardContent className="grid gap-4 xl:grid-cols-[1fr_420px]">
+      <CardContent className="grid gap-3">
+        {disabled && (
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm font-medium text-slate-600 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-300">
+            `hello_world` uses a fixed Meta sample template.
+          </div>
+        )}
         <div className="grid gap-3">
           {fields.length === 0 ? (
-            <EmptyState title="No dynamic fields" text="For a template like 'your punch was recorded at {{1}}', add a field named Punch Time and set a value such as 5:30 PM." />
+            <EmptyState title="No variables" text="Excel columns besides the phone number appear here as template variables." />
           ) : (
             fields.map((field, index) => (
               <div key={field.id} className="grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-900/40 md:grid-cols-[90px_1fr_1fr_auto]">
                 <Badge className="bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200">{`{{${index + 1}}}`}</Badge>
                 <label className="grid gap-1">
-                  <span className="text-xs font-semibold text-slate-500">Field Name</span>
+                  <FieldLabel>Field Name</FieldLabel>
                   <Input
                     value={field.label}
+                    disabled={disabled}
                     placeholder="Punch Time"
                     onChange={(event) =>
                       setFields((current) =>
@@ -909,9 +1127,10 @@ function DynamicFieldsCard({
                   />
                 </label>
                 <label className="grid gap-1">
-                  <span className="text-xs font-semibold text-slate-500">Default Value</span>
+                  <FieldLabel>Default Value</FieldLabel>
                   <Input
                     value={field.defaultValue}
+                    disabled={disabled}
                     placeholder="5:30 PM"
                     onChange={(event) =>
                       setFields((current) =>
@@ -920,21 +1139,12 @@ function DynamicFieldsCard({
                     }
                   />
                 </label>
-                <Button variant="ghost" size="icon" onClick={() => setFields((current) => current.filter((item) => item.id !== field.id))} title="Delete field">
+                <Button variant="ghost" size="icon" onClick={() => setFields((current) => current.filter((item) => item.id !== field.id))} disabled={disabled} title="Delete field">
                   <Trash2 size={16} />
                 </Button>
               </div>
             ))
           )}
-          <div className="rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-            Excel import tip: use columns like <span className="font-semibold text-slate-900 dark:text-slate-100">Mobile Number</span>,{" "}
-            <span className="font-semibold text-slate-900 dark:text-slate-100">Punch Time</span>,{" "}
-            <span className="font-semibold text-slate-900 dark:text-slate-100">Employee Name</span>. Extra columns become dynamic fields automatically.
-          </div>
-        </div>
-        <div>
-          <p className="mb-2 text-sm font-semibold">Meta Payload Preview</p>
-          <pre className="max-h-[360px] overflow-auto rounded-lg bg-slate-950 p-4 text-xs text-emerald-100">{prettyJson(samplePayload)}</pre>
         </div>
       </CardContent>
     </Card>
@@ -970,23 +1180,6 @@ function DropZone({ onFiles, onPasteNumbers }: { onFiles: (files: File[]) => voi
         <p className="text-sm text-slate-500">Supports newline, comma, semicolon, and tab separated numbers.</p>
       </div>
     </div>
-  );
-}
-
-function StatCard({ label, value, tone = "slate" }: { label: string; value: string | number; tone?: "slate" | "emerald" | "rose" | "sky" }) {
-  const tones = {
-    slate: "text-slate-900 dark:text-slate-100",
-    emerald: "text-emerald-700 dark:text-emerald-300",
-    rose: "text-rose-700 dark:text-rose-300",
-    sky: "text-sky-700 dark:text-sky-300",
-  };
-  return (
-    <Card>
-      <CardContent>
-        <p className="text-sm font-semibold text-slate-500">{label}</p>
-        <p className={`mt-2 text-3xl font-black ${tones[tone]}`}>{value}</p>
-      </CardContent>
-    </Card>
   );
 }
 
